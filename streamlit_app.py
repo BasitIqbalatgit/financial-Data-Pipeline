@@ -2,6 +2,12 @@
 Streamlit UI for Financial Data Pipeline
 
 A web interface for managing and visualizing financial data from SEC filings.
+
+Production-grade features:
+- Data lineage tracking and display
+- Filing version comparison
+- Confidence scoring visualization
+- Context-aware validation
 """
 
 import streamlit as st
@@ -11,14 +17,16 @@ import plotly.graph_objects as go
 from datetime import datetime
 import sys
 import os
+import json
 
 # Add modules to path
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from modules.database import FinancialDatabase
 from modules.automation import PipelineOrchestrator
-from modules.validation import full_validation
+from modules.validation import full_validation, validate_with_lineage, ValidationResult
 from modules.normalization import normalize_and_calculate
+from modules.lineage import DataLineage
 
 
 # Page configuration
@@ -44,9 +52,13 @@ def main():
     
     # Sidebar navigation
     st.sidebar.title("Navigation")
+    
+    st.sidebar.subheader("Core")
     page = st.sidebar.radio(
         "Select Page",
-        ["Dashboard", "View Data", "Manage Companies", "Run Pipeline", "Schedule Automation", "Data Validation"]
+        ["Dashboard", "View Data", "Manage Companies", "Run Pipeline", "Schedule Automation", "Data Validation",
+         "Data Lineage", "Filing Versions"],
+        label_visibility="collapsed"
     )
     
     if page == "Dashboard":
@@ -61,6 +73,10 @@ def main():
         show_schedule_automation()
     elif page == "Data Validation":
         show_data_validation()
+    elif page == "Data Lineage":
+        show_data_lineage()
+    elif page == "Filing Versions":
+        show_filing_versions()
 
 
 def show_dashboard():
@@ -836,6 +852,246 @@ def show_data_validation():
         
     except Exception as e:
         st.error(f"Error during validation: {str(e)}")
+
+
+def show_data_lineage():
+    """Display data lineage information."""
+    st.header("Data Lineage")
+    st.markdown("Track the provenance and transformation history of financial data.")
+    
+    db = st.session_state.db
+    
+    try:
+        with db._get_connection() as conn:
+            companies = pd.read_sql_query(
+                "SELECT company_id, company_name, ticker FROM companies ORDER BY company_name",
+                conn
+            )
+        
+        if companies.empty:
+            st.warning("No companies in database.")
+            return
+        
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            selected_company = st.selectbox(
+                "Select Company",
+                options=companies['company_id'].tolist(),
+                format_func=lambda x: companies[companies['company_id'] == x]['company_name'].iloc[0],
+                key="lineage_company"
+            )
+        
+        # Get available periods
+        with db._get_connection() as conn:
+            periods = pd.read_sql_query(
+                "SELECT DISTINCT period_date FROM financial_data WHERE company_id = ? ORDER BY period_date DESC",
+                conn,
+                params=(selected_company,)
+            )
+        
+        with col2:
+            selected_period = st.selectbox(
+                "Select Period",
+                options=periods['period_date'].tolist() if not periods.empty else [],
+                key="lineage_period"
+            )
+        
+        if not selected_period:
+            st.info("No data available for this company.")
+            return
+        
+        # Get data with lineage
+        data_with_lineage = db.get_financial_data_with_lineage(selected_company, selected_period)
+        
+        if not data_with_lineage:
+            st.info("No lineage data available.")
+            return
+        
+        st.subheader(f"Lineage for Period: {selected_period}")
+        
+        # Create lineage table
+        lineage_rows = []
+        for record in data_with_lineage:
+            lineage_rows.append({
+                "Metric": record.get('metric_name', 'N/A'),
+                "Value": f"{record.get('value', 0):,.0f}" if record.get('value') else "N/A",
+                "Extraction Method": record.get('extraction_method', 'N/A'),
+                "Taxonomy Version": record.get('taxonomy_version', 'N/A'),
+                "Original Tag": record.get('original_tag', 'N/A'),
+                "Confidence": f"{record.get('confidence_score', 1.0):.0%}" if record.get('confidence_score') else "N/A"
+            })
+        
+        lineage_df = pd.DataFrame(lineage_rows)
+        st.dataframe(lineage_df, use_container_width=True)
+        
+        # Confidence score visualization
+        st.subheader("Confidence Score Distribution")
+        
+        confidence_data = [
+            {
+                "Metric": row.get('metric_name'),
+                "Confidence": row.get('confidence_score', 1.0) or 1.0
+            }
+            for row in data_with_lineage if row.get('confidence_score') is not None
+        ]
+        
+        if confidence_data:
+            confidence_df = pd.DataFrame(confidence_data)
+            
+            fig = px.bar(
+                confidence_df,
+                x='Metric',
+                y='Confidence',
+                color='Confidence',
+                color_continuous_scale=['red', 'yellow', 'green'],
+                title='Confidence Scores by Metric'
+            )
+            fig.update_layout(yaxis_range=[0, 1])
+            fig.update_xaxes(tickangle=45)
+            st.plotly_chart(fig, use_container_width=True)
+        
+        # Normalization steps
+        st.subheader("Normalization History")
+        
+        for record in data_with_lineage:
+            if record.get('normalization_applied'):
+                norm_steps = record.get('normalization_applied')
+                if isinstance(norm_steps, str):
+                    try:
+                        norm_steps = json.loads(norm_steps)
+                    except:
+                        norm_steps = [norm_steps]
+                
+                if norm_steps:
+                    with st.expander(f"{record.get('metric_name', 'Unknown')} - Normalization Steps"):
+                        for step in norm_steps:
+                            st.code(step)
+        
+    except Exception as e:
+        st.error(f"Error loading lineage data: {str(e)}")
+
+
+def show_filing_versions():
+    """Display and compare filing versions."""
+    st.header("Filing Versions")
+    st.markdown("Track restatements and amendments across filing versions.")
+    
+    db = st.session_state.db
+    
+    try:
+        with db._get_connection() as conn:
+            companies = pd.read_sql_query(
+                "SELECT company_id, company_name, ticker FROM companies ORDER BY company_name",
+                conn
+            )
+        
+        if companies.empty:
+            st.warning("No companies in database.")
+            return
+        
+        selected_company = st.selectbox(
+            "Select Company",
+            options=companies['company_id'].tolist(),
+            format_func=lambda x: companies[companies['company_id'] == x]['company_name'].iloc[0],
+            key="versions_company"
+        )
+        
+        # Get filing versions
+        versions = db.get_filing_versions(selected_company)
+        
+        if not versions:
+            st.info("No filing versions recorded yet. Run the pipeline to populate version data.")
+            return
+        
+        st.subheader("Filing Version History")
+        
+        # Display versions table
+        versions_df = pd.DataFrame([
+            {
+                "Period End": v.get('period_end_date', 'N/A'),
+                "Filing Type": v.get('filing_type', 'N/A'),
+                "Version": v.get('version_number', 1),
+                "Accession Number": v.get('accession_number', 'N/A'),
+                "Filing Date": v.get('filing_date', 'N/A'),
+                "Is Current": "Yes" if v.get('is_current') else "No",
+                "Reason": v.get('reason', 'original')
+            }
+            for v in versions
+        ])
+        
+        st.dataframe(versions_df, use_container_width=True)
+        
+        # Version comparison
+        st.subheader("Version Comparison")
+        
+        periods_with_versions = {}
+        for v in versions:
+            period = v.get('period_end_date', 'Unknown')
+            if period not in periods_with_versions:
+                periods_with_versions[period] = []
+            periods_with_versions[period].append(v)
+        
+        # Find periods with multiple versions
+        multi_version_periods = {k: v for k, v in periods_with_versions.items() if len(v) > 1}
+        
+        if multi_version_periods:
+            selected_period = st.selectbox(
+                "Select Period to Compare Versions",
+                options=list(multi_version_periods.keys()),
+                key="compare_period"
+            )
+            
+            if selected_period:
+                period_versions = multi_version_periods[selected_period]
+                st.info(f"Period {selected_period} has {len(period_versions)} versions")
+                
+                # Show version timeline
+                fig = go.Figure()
+                
+                for v in period_versions:
+                    fig.add_trace(go.Scatter(
+                        x=[v.get('filing_date')],
+                        y=[v.get('version_number')],
+                        mode='markers+text',
+                        name=f"Version {v.get('version_number')}",
+                        text=[f"V{v.get('version_number')}: {v.get('reason')}"],
+                        textposition="top center",
+                        marker=dict(size=15)
+                    ))
+                
+                fig.update_layout(
+                    title=f"Version Timeline for {selected_period}",
+                    xaxis_title="Filing Date",
+                    yaxis_title="Version Number",
+                    showlegend=True
+                )
+                st.plotly_chart(fig, use_container_width=True)
+        else:
+            st.info("No periods with multiple versions found.")
+        
+        # Show filings with enhanced metadata
+        st.subheader("All Filings")
+        
+        filings = db.get_all_filings(selected_company)
+        
+        if filings:
+            filings_df = pd.DataFrame([
+                {
+                    "Filing Type": f.get('filing_type', 'N/A'),
+                    "Filing Date": f.get('filing_date', 'N/A'),
+                    "Accession Number": f.get('accession_number', 'N/A'),
+                    "Period End": f.get('period_end_date', 'N/A'),
+                    "Taxonomy Version": f.get('taxonomy_version', 'N/A'),
+                    "Is Amended": "Yes" if f.get('is_amended') else "No"
+                }
+                for f in filings
+            ])
+            
+            st.dataframe(filings_df, use_container_width=True)
+        
+    except Exception as e:
+        st.error(f"Error loading filing versions: {str(e)}")
 
 
 if __name__ == "__main__":
